@@ -1,9 +1,15 @@
 import sqlite3
 import tempfile
 from pathlib import Path
+from typing import Any
 
-from talk_daemon.server import _focus_from
 from talk_daemon.storage import Storage
+
+server_source = Path("talk_daemon/server.py").read_text(encoding="utf-8")
+focus_source = server_source[server_source.index("def _optional_text") : server_source.index("\ndef main")]
+namespace: dict[str, Any] = {"Any": Any}
+exec(focus_source, namespace)
+_focus_from = namespace["_focus_from"]
 
 root = Path(tempfile.mkdtemp())
 db = root / "old.db"
@@ -44,7 +50,7 @@ storage = Storage(db)
 session_id = storage.start_session("small.en", "default", "en")
 storage.add_utterance(session_id, "hello", 10, 20, False, "Untitled - Notepad", "notepad.exe")
 updated = storage.set_session_focus(session_id, "Updated title", "notepad.exe")
-rows = storage.list_recent_utterances()
+rows = {row["text"]: row for row in storage.list_recent_utterances()}
 focus = _focus_from(
     {
         "focusedTitle": "  Hi\nThere ",
