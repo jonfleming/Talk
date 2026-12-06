@@ -20,17 +20,22 @@ const settingsMenu = document.getElementById('settingsMenu');
 const quitMenu = document.getElementById('quitMenu');
 
 let currentState = null;
+let refreshGeneration = 0;
 
 
 
 async function refresh() {
+  const generation = ++refreshGeneration;
   try {
     const [state, items, config] = await Promise.all([
       window.talkApi.getState().catch(() => ({ recording: false, model: 'small.en', language: 'en', connected: false })),
-      window.talkApi.listHistory(100).catch(() => []),
+      window.talkApi.listHistory(100),
       window.talkApi.getConfig().catch(() => ({ hotkey: 'Ctrl+Alt+D', model: 'small.en', language: 'en', injectionMode: 'autohotkey' })),
     ]);
-    if (state.connected === false) {
+    if (generation !== refreshGeneration) {
+      return;
+    }
+    if (items.length === 0 && state.connected === false) {
       emptyState.textContent = 'Connecting to daemon...';
       emptyState.hidden = false;
     } else if (items.length === 0) {
@@ -44,6 +49,9 @@ async function refresh() {
     renderConfig(config);
     currentState = state;
   } catch (error) {
+    if (generation !== refreshGeneration) {
+      return;
+    }
     console.error('Error refreshing history:', error);
     // Fallback: try to get config at least
     try {
@@ -53,7 +61,7 @@ async function refresh() {
       console.error('Error loading config:', e);
     }
     // Show specific error if daemon is not connected
-    if (error.message && error.message.includes('connect') || error.message.includes('ECONNREFUSED')) {
+    if (error.message && (error.message.includes('connect') || error.message.includes('ECONNREFUSED'))) {
       emptyState.hidden = false;
       emptyState.textContent = 'Daemon not connected. Please wait a moment and try again.';
     } else {
@@ -81,6 +89,15 @@ function renderState(state) {
   }
 }
 
+function formatFocusedApp(item) {
+  const title = typeof item.focused_title === 'string' ? item.focused_title.trim() : '';
+  const exe = typeof item.focused_exe === 'string' ? item.focused_exe.trim() : '';
+  if (exe && title) {
+    return `${exe} · ${title}`;
+  }
+  return exe || title;
+}
+
 function renderItems(items) {
   historyList.innerHTML = '';
   // emptyState.hidden is handled in refresh
@@ -91,17 +108,31 @@ function renderItems(items) {
 
     const meta = document.createElement('div');
     meta.className = 'entryMeta';
-    meta.innerHTML = [
-      `<span>${new Date(item.created_at).toLocaleString()}</span>`,
-      `<span>${item.duration_ms} ms</span>`,
-      `<span>${item.latency_ms} ms latency</span>`,
-      `<span>${item.model_name}</span>`,
-      `<span>${item.injected ? 'Injected' : 'Not injected'}</span>`,
-    ].join('');
+    const details = [
+      new Date(item.created_at).toLocaleString(),
+      `${item.duration_ms} ms`,
+      `${item.latency_ms} ms latency`,
+      item.model_name,
+      item.injected ? 'Injected' : 'Not injected',
+    ];
+    for (const detail of details) {
+      const span = document.createElement('span');
+      span.textContent = detail;
+      meta.append(span);
+    }
 
     const text = document.createElement('p');
     text.className = 'entryText';
     text.textContent = item.text;
+
+    const appLabel = formatFocusedApp(item);
+    if (appLabel) {
+      const app = document.createElement('div');
+      app.className = 'entryApp';
+      app.title = appLabel;
+      app.textContent = appLabel.length > 140 ? `${appLabel.slice(0, 137)}…` : appLabel;
+      article.append(app);
+    }
 
     article.append(meta, text);
     historyList.append(article);
@@ -151,6 +182,7 @@ window.talkApi.onState((newState) => {
   currentState = newState;
 });
 window.talkApi.onTranscript(() => refresh());
+window.talkApi.onHistoryRefresh(() => refresh());
 window.talkApi.onPartialTranscript((data) => {
   liveTranscriptText.textContent = data.text;
 });

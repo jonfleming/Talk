@@ -37,6 +37,8 @@ class Storage:
         duration_ms: int,
         latency_ms: int,
         injected: bool,
+        focused_title: str | None = None,
+        focused_exe: str | None = None,
     ) -> int:
         with sqlite3.connect(self.database_path) as connection:
             cursor = connection.execute(
@@ -47,13 +49,41 @@ class Storage:
                     text,
                     duration_ms,
                     latency_ms,
-                    injected
+                    injected,
+                    focused_title,
+                    focused_exe
                 )
-                VALUES (?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (session_id, self._now(), text, duration_ms, latency_ms, int(injected)),
+                (
+                    session_id,
+                    self._now(),
+                    text,
+                    duration_ms,
+                    latency_ms,
+                    int(injected),
+                    focused_title,
+                    focused_exe,
+                ),
             )
             return int(cursor.lastrowid)
+
+    def set_session_focus(
+        self,
+        session_id: int,
+        focused_title: str | None,
+        focused_exe: str | None,
+    ) -> int:
+        with sqlite3.connect(self.database_path) as connection:
+            cursor = connection.execute(
+                """
+                UPDATE utterances
+                SET focused_title = ?, focused_exe = ?
+                WHERE session_id = ?
+                """,
+                (focused_title, focused_exe, session_id),
+            )
+            return cursor.rowcount
 
     def mark_injected(self, utterance_id: int, injected: bool) -> None:
         with sqlite3.connect(self.database_path) as connection:
@@ -74,6 +104,8 @@ class Storage:
                     utterances.duration_ms,
                     utterances.latency_ms,
                     utterances.injected,
+                    utterances.focused_title,
+                    utterances.focused_exe,
                     sessions.id AS session_id,
                     sessions.model_name,
                     sessions.device_name,
@@ -112,10 +144,21 @@ class Storage:
                     duration_ms INTEGER NOT NULL,
                     latency_ms INTEGER NOT NULL,
                     injected INTEGER NOT NULL DEFAULT 0,
+                    focused_title TEXT,
+                    focused_exe TEXT,
                     FOREIGN KEY (session_id) REFERENCES sessions(id)
                 )
                 """
             )
+            self._ensure_utterance_columns(connection)
+
+    @staticmethod
+    def _ensure_utterance_columns(connection: sqlite3.Connection) -> None:
+        existing = {row[1] for row in connection.execute("PRAGMA table_info(utterances)").fetchall()}
+        if "focused_title" not in existing:
+            connection.execute("ALTER TABLE utterances ADD COLUMN focused_title TEXT")
+        if "focused_exe" not in existing:
+            connection.execute("ALTER TABLE utterances ADD COLUMN focused_exe TEXT")
 
     @staticmethod
     def _now() -> str:

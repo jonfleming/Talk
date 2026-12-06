@@ -6,6 +6,7 @@ const { spawn } = require('node:child_process');
 const { app, BrowserWindow, Menu, Tray, globalShortcut, ipcMain, nativeImage, Notification, clipboard } = require('electron');
 const WebSocket = require('ws');
 const config = require('./config');
+const foreground = require('./foreground');
 const ahkPathDefault = String.raw`C:\Program Files\AutoHotkey\v2\AutoHotkey64.exe`;
 
 const DAEMON_HOST = '127.0.0.1';
@@ -224,6 +225,10 @@ function openHistoryWindow() {
     historyWindow = null;
   });
 
+  historyWindow.on('focus', () => {
+    historyWindow.webContents.send('history:refresh');
+  });
+
   historyWindow.loadFile(path.join(__dirname, 'renderer', 'history.html'));
 }
 
@@ -306,7 +311,7 @@ function startDaemon() {
     daemonArgs = ['-m', 'talk_daemon.server'];
   }
 
-  daemonProcess = spawn(daemonCommand, daemonArgs, {
+  const child = spawn(daemonCommand, daemonArgs, {
     cwd: unpackedAppPath,
     stdio: 'pipe',  // Changed back to 'pipe' for proper event handling
     windowsHide: true,
@@ -321,30 +326,39 @@ function startDaemon() {
     },
   });
 
-  console.log('Daemon process spawned, PID:', daemonProcess.pid);
+  daemonProcess = child;
+  console.log('Daemon process spawned, PID:', child.pid);
 
-  daemonProcess.stdout.on('data', (chunk) => {
+  child.stdout.on('data', (chunk) => {
     console.log('DAEMON:', chunk.toString().trim());
   });
 
-  daemonProcess.stderr.on('data', (chunk) => {
+  child.stderr.on('data', (chunk) => {
     console.error('DAEMON ERROR:', chunk.toString().trim());
   });
 
-  daemonProcess.on('error', (error) => {
+  child.on('error', (error) => {
+    if (daemonProcess !== child) {
+      return;
+    }
     console.error(`Failed to start daemon: ${error.message}`);
     daemonFailure = new Error(`Failed to start Talk daemon: ${error.message}`);
     currentState = { ...currentState, connected: false, startupError: daemonFailure.message };
     broadcastState();
+    wakeDaemonWaiters();
   });
 
-  daemonProcess.on('exit', (code) => {
+  child.on('exit', (code) => {
+    if (daemonProcess !== child) {
+      return;
+    }
     console.error(`Daemon exited with code ${code ?? 'unknown'}`);
     daemonProcess = null;
     socketOpen = false;
     daemonFailure = new Error(`Talk daemon exited with code ${code ?? 'unknown'}. Check the terminal for the startup error.`);
     currentState = { ...currentState, connected: false, startupError: daemonFailure.message };
     broadcastState();
+    wakeDaemonWaiters();
   });
 }
 
@@ -392,21 +406,39 @@ function startHotkey() {
   });
 }
 
-function connectSocket(retryCount = 0) {
-  socket = new WebSocket(daemonUrl());
+function failPendingRequests(error) {
+  for (const pending of pendingRequests.values()) {
+    pending.reject(error);
+  }
+  pendingRequests.clear();
+}
 
-  socket.on('open', () => {
+function wakeDaemonWaiters() {
+  if (resolveDaemonReady) {
+    resolveDaemonReady();
+    resolveDaemonReady = null;
+  }
+}
+
+function connectSocket() {
+  const activeSocket = new WebSocket(daemonUrl());
+  socket = activeSocket;
+
+  activeSocket.on('open', () => {
+    if (socket !== activeSocket) {
+      return;
+    }
     socketOpen = true;
     currentState = { ...currentState, connected: true, startupError: null };
     broadcastState();
-    if (resolveDaemonReady) {
-      resolveDaemonReady();
-      resolveDaemonReady = null;
-    }
+    wakeDaemonWaiters();
     sendCommand('state.get').catch(() => null);
   });
 
-  socket.on('message', (buffer) => {
+  activeSocket.on('message', (buffer) => {
+    if (socket !== activeSocket) {
+      return;
+    }
     const message = JSON.parse(buffer.toString());
     if (message.id) {
       const pending = pendingRequests.get(message.id);
@@ -441,42 +473,72 @@ function connectSocket(retryCount = 0) {
     }
   });
 
-  socket.on('close', () => {
+  activeSocket.on('close', () => {
+    if (socket !== activeSocket) {
+      return;
+    }
     socketOpen = false;
+    failPendingRequests(new Error('Talk daemon connection closed'));
     currentState = { ...currentState, connected: false };
     broadcastState();
-    resetDaemonReadyPromise();
-    if (retryCount < 20 && !app.isQuitting) {
-      setTimeout(() => connectSocket(retryCount + 1), 300);
+    // A failed attempt before the first open must keep the same promise.
+    // Replacing it leaves the History window waiting on a promise that never resolves.
+    if (!resolveDaemonReady) {
+      resetDaemonReadyPromise();
+    }
+    if (!app.isQuitting && !daemonFailure) {
+      setTimeout(() => {
+        if (!socketOpen && !app.isQuitting && !daemonFailure) {
+          connectSocket();
+        }
+      }, 300);
     }
   });
 
-  socket.on('error', () => {
+  activeSocket.on('error', (error) => {
+    if (socket !== activeSocket) {
+      return;
+    }
+    console.error(`Daemon socket error: ${error.message}`);
     socketOpen = false;
   });
 }
 
 async function waitForDaemonConnection(timeoutMs = DAEMON_CONNECT_TIMEOUT_MS) {
-  if (socketOpen) {
-    return;
-  }
+  const deadline = Date.now() + timeoutMs;
 
-  if (daemonFailure) {
-    throw daemonFailure;
-  }
+  while (!socketOpen) {
+    if (daemonFailure) {
+      throw daemonFailure;
+    }
 
-  await Promise.race([
-    daemonReadyPromise,
-    new Promise((_, reject) => {
-      setTimeout(() => {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      const seconds = Math.round(timeoutMs / 1000);
+      throw new Error(`Talk daemon did not connect within ${seconds} seconds. Check the terminal for startup errors.`);
+    }
+
+    const ready = daemonReadyPromise;
+    let timer;
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error('timeout')), remaining);
+    });
+
+    try {
+      await Promise.race([ready, timeout]);
+    } catch (error) {
+      if (Date.now() >= deadline) {
         const seconds = Math.round(timeoutMs / 1000);
-        reject(new Error(`Talk daemon did not connect within ${seconds} seconds. Check the terminal for startup errors.`));
-      }, timeoutMs);
-    }),
-  ]);
+        throw new Error(`Talk daemon did not connect within ${seconds} seconds. Check the terminal for startup errors.`);
+      }
+      throw error;
+    } finally {
+      clearTimeout(timer);
+    }
 
-  if (daemonFailure) {
-    throw daemonFailure;
+    if (!socketOpen && daemonReadyPromise === ready) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
   }
 }
 
@@ -520,17 +582,14 @@ async function sendCommand(command, payload = {}) {
   });
 }
 
-async function sendCommandOrFallback(command, payload, fallbackValue) {
-  try {
-    return await sendCommand(command, payload);
-  } catch {
-    return fallbackValue;
-  }
-}
-
 async function toggleDictation() {
+  const focusPromise = currentState.recording ? null : foreground.queryFocusedApp();
   try {
-    await sendCommand('dictation.toggle');
+    const result = await sendCommand('dictation.toggle');
+    if (focusPromise && result?.recording && result.sessionId) {
+      focusPromise.then((focus) => attachFocusedApp(result.sessionId, focus)).catch(() => null);
+    }
+    return result;
   } catch (error) {
     if (cfg.notificationsEnabled !== false) {
       new Notification({
@@ -539,6 +598,26 @@ async function toggleDictation() {
       }).show();
     }
   }
+}
+
+function attachFocusedApp(sessionId, focus) {
+  if (!focus || (!focus.title && !focus.exe)) {
+    return null;
+  }
+
+  return sendCommand('dictation.set_focus', {
+    sessionId,
+    focusedTitle: focus.title,
+    focusedExe: focus.exe,
+  }).then((response) => {
+    if (!response?.updated) {
+      return response;
+    }
+    BrowserWindow.getAllWindows().forEach((window) => {
+      window.webContents.send('history:refresh');
+    });
+    return response;
+  }).catch(() => null);
 }
 
 async function handleTranscript(transcript) {
@@ -640,18 +719,22 @@ function registerHotkeys() {
 
 function setupIpc() {
   ipcMain.handle('history:list', async (_event, { limit }) => {
-    const response = await sendCommandOrFallback('history.list', { limit }, { items: [] });
+    const response = await sendCommand('history.list', { limit });
     return response.items;
   });
 
   ipcMain.handle('state:get', async () => {
-    const daemonState = await sendCommandOrFallback('state.get', {}, currentState);
-    currentState = { ...daemonState, connected: true, startupError: null };
+    try {
+      const daemonState = await sendCommand('state.get');
+      currentState = { ...daemonState, connected: true, startupError: null };
+    } catch (error) {
+      currentState = { ...currentState, connected: false, startupError: error.message };
+    }
     refreshTrayMenu();
     return currentState;
   });
 
-  ipcMain.handle('dictation:toggle', async () => sendCommand('dictation.toggle'));
+  ipcMain.handle('dictation:toggle', async () => toggleDictation());
 
   ipcMain.handle('config:get', () => cfg);
 
@@ -695,6 +778,7 @@ app.on('before-quit', () => {
   if (hotkeyProcess) {
     hotkeyProcess.kill();
   }
+  foreground.stop();
   if (waveformWindow) {
     waveformWindow.close();
   }
@@ -708,6 +792,7 @@ app.on('window-all-closed', () => {
 });
 
 app.whenReady().then(async () => {
+  foreground.start(path.join(app.getAppPath().replace(/app\.asar$/, 'app.asar.unpacked'), 'scripts', 'foreground.ps1'));
   daemonPort = await findAvailablePort();
   startDaemon();
   startHotkey();

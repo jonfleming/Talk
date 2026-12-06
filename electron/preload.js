@@ -25,4 +25,9 @@ contextBridge.exposeInMainWorld('talkApi', {
     ipcRenderer.on('transcript:partial', listener);
     return () => ipcRenderer.removeListener('transcript:partial', listener);
   },
+  onHistoryRefresh: (handler) => {
+    const listener = () => handler();
+    ipcRenderer.on('history:refresh', listener);
+    return () => ipcRenderer.removeListener('history:refresh', listener);
+  },
 });

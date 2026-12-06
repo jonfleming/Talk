@@ -28,6 +28,7 @@ class TalkDaemon:
         self.storage = Storage(Path(db_path))
         self.clients: set[ServerConnection] = set()
         self.current_session_id: int | None = None
+        self.current_focus: tuple[str | None, str | None] = (None, None)
         self.streaming_task: asyncio.Task[None] | None = None
 
     async def handle(self, websocket: ServerConnection) -> None:
@@ -51,11 +52,18 @@ class TalkDaemon:
             elif command == "state.get":
                 data = self._state()
             elif command == "dictation.start":
-                data = await self._start_dictation()
+                data = await self._start_dictation(payload.get("payload") or {})
             elif command == "dictation.stop":
                 data = await self._stop_dictation()
             elif command == "dictation.toggle":
-                data = await self._stop_dictation() if self.recorder.is_recording else await self._start_dictation()
+                body = payload.get("payload") or {}
+                data = (
+                    await self._stop_dictation()
+                    if self.recorder.is_recording
+                    else await self._start_dictation(body)
+                )
+            elif command == "dictation.set_focus":
+                data = self._set_focus(payload.get("payload") or {})
             elif command == "history.list":
                 limit = int(payload.get("payload", {}).get("limit", 100))
                 data = {"items": self.storage.list_recent_utterances(limit=limit)}
@@ -71,10 +79,11 @@ class TalkDaemon:
         except Exception as exc:  # noqa: BLE001
             return {"id": request_id, "ok": False, "error": str(exc)}
 
-    async def _start_dictation(self) -> dict[str, Any]:
+    async def _start_dictation(self, body: dict[str, Any] | None = None) -> dict[str, Any]:
         if self.recorder.is_recording:
             return self._state()
 
+        self.current_focus = _focus_from(body or {})
         self.current_session_id = self.storage.start_session(
             model_name=self.model_name,
             device_name="default",
@@ -84,7 +93,26 @@ class TalkDaemon:
         self.streaming_task = asyncio.create_task(self._stream_transcription())
         state = self._state()
         await self._broadcast(self._event(STATE_CHANGED_EVENT, state))
-        return state
+        return {**state, "sessionId": self.current_session_id}
+
+    def _set_focus(self, body: dict[str, Any]) -> dict[str, Any]:
+        session_id = int(body.get("sessionId") or 0)
+        if session_id <= 0:
+            raise ValueError("sessionId is required")
+
+        title, exe = _focus_from(body)
+        if title is None and exe is None:
+            return {"sessionId": session_id, "updated": 0}
+
+        if self.current_session_id == session_id:
+            self.current_focus = (title, exe)
+        updated = self.storage.set_session_focus(session_id, title, exe)
+        return {
+            "sessionId": session_id,
+            "updated": updated,
+            "focusedTitle": title,
+            "focusedExe": exe,
+        }
 
     async def _stop_dictation(self) -> dict[str, Any]:
         if not self.recorder.is_recording:
@@ -95,8 +123,10 @@ class TalkDaemon:
             self.streaming_task = None
 
         session_id = self.current_session_id
+        focused_title, focused_exe = self.current_focus
         result = self.recorder.stop()
         self.current_session_id = None
+        self.current_focus = (None, None)
 
         if session_id is None:
             return self._state()
@@ -114,6 +144,8 @@ class TalkDaemon:
                 duration_ms=result.duration_ms,
                 latency_ms=latency_ms,
                 injected=False,
+                focused_title=focused_title,
+                focused_exe=focused_exe,
             )
             await self._broadcast(
                 self._event(
@@ -191,6 +223,22 @@ async def run() -> None:
     async with serve(daemon.handle, host, port):
         print(f"Talk daemon listening on ws://{host}:{port}")
         await asyncio.Future()
+
+
+def _optional_text(value: Any, limit: int = 500) -> str | None:
+    if not isinstance(value, str):
+        return None
+    cleaned = value.replace("\r", " ").replace("\n", " ").strip()
+    if not cleaned:
+        return None
+    return cleaned[:limit]
+
+
+def _focus_from(body: dict[str, Any]) -> tuple[str | None, str | None]:
+    exe = _optional_text(body.get("focusedExe"), limit=260)
+    if exe:
+        exe = exe.replace("\\", "/").split("/")[-1] or None
+    return (_optional_text(body.get("focusedTitle")), exe)
 
 
 def main() -> None:

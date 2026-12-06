@@ -14,7 +14,7 @@ Lightweight Windows dictation app scaffold built around Electron, a local Python
 - Press the configured hotkey (default: `Ctrl+Alt+D`) to start recording
 - Press the hotkey again to stop recording and transcribe
 - Final transcript is injected into the active window when AutoHotkey is available
-- Every utterance is stored and browsable in the history window
+- Every utterance is stored and browsable in the history window, including the focused window title and executable (`ahk_exe`) from when dictation started
 - Settings can be accessed from the tray menu to configure model, hotkey, injection mode, and language
 
 This scaffold is optimized for a fast local iteration loop. It does not yet implement streaming partial transcripts, advanced VAD tuning, or app-specific injection rules.
@@ -115,6 +115,6 @@ The app will create its database at `%APPDATA%\talk\talk.db` and config at `%APP
 ## Suggested next improvements
 
 - Add settings UI for model, hotkey, and injection mode ✅
-- Save focused app metadata with each utterance
+- Save focused app metadata with each utterance ✅
 - Stream partial transcripts while recording
 - Add real VAD segmentation instead of whole-utterance transcription on stop
