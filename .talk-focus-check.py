@@ -58,11 +58,10 @@ focus = _focus_from(
     }
 )
 assert updated == 1, updated
-assert rows[0]["focused_title"] == "Updated title"
-assert rows[0]["focused_exe"] == "notepad.exe"
-assert rows[1]["text"] == "old"
-assert rows[1]["focused_title"] is None
-assert rows[1]["focused_exe"] is None
+assert rows["hello"]["focused_title"] == "Updated title"
+assert rows["hello"]["focused_exe"] == "notepad.exe"
+assert rows["old"]["focused_title"] is None
+assert rows["old"]["focused_exe"] is None
 assert focus == ("Hi There", "notepad.exe"), focus
 
 fresh = Storage(root / "fresh.db")
@@ -71,4 +70,9 @@ fresh.add_utterance(fresh_session, "new", 1, 1, False, None, "Code.exe")
 fresh_rows = fresh.list_recent_utterances()
 assert fresh_rows[0]["focused_title"] is None
 assert fresh_rows[0]["focused_exe"] == "Code.exe"
+columns = {
+    row[1]
+    for row in sqlite3.connect(db).execute("PRAGMA table_info(utterances)")
+}
+assert {"focused_title", "focused_exe"} <= columns
 print("storage ok")
